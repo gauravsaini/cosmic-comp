@@ -8,6 +8,8 @@ use tracing::{debug, error};
 
 const BASE_SAFETY_MARGIN: Duration = Duration::from_millis(3);
 const SAMPLE_TIME_WINDOW: usize = 5;
+/// Hysteresis hold window (frames) before demoting back to double buffering (Mutter !1441).
+const TRIPLE_BUFFER_HOLD_FRAMES: u32 = 45;
 
 pub struct Timings {
     refresh_interval_ns: Option<NonZeroU64>,
@@ -15,8 +17,9 @@ pub struct Timings {
     vrr: bool,
     vendor: Option<u32>,
 
-    pub pending_frame: Option<PendingFrame>,
+    pub in_flight_frames: VecDeque<PendingFrame>,
     pub previous_frames: VecDeque<Frame>,
+    triple_buffering_hold: u32,
 }
 
 #[derive(Debug)]
@@ -88,8 +91,9 @@ impl Timings {
             vrr,
             vendor,
 
-            pending_frame: None,
+            in_flight_frames: VecDeque::with_capacity(2),
             previous_frames: VecDeque::new(),
+            triple_buffering_hold: 0,
         }
     }
 
@@ -122,8 +126,29 @@ impl Timings {
         self.vrr
     }
 
+    pub fn is_triple_buffering_active(&self) -> bool {
+        !self.vrr && self.triple_buffering_hold > 0
+    }
+
+    pub fn promote_triple_buffering(&mut self) {
+        if !self.vrr {
+            self.triple_buffering_hold = TRIPLE_BUFFER_HOLD_FRAMES;
+        }
+    }
+
     pub fn start_render(&mut self, clock: &Clock<Monotonic>) {
-        self.pending_frame = Some(PendingFrame {
+        // Drop any aborted unsubmitted render attempt before pushing a fresh frame.
+        if self
+            .in_flight_frames
+            .back()
+            .is_some_and(|f| f.presentation_submitted.is_none())
+        {
+            let _ = self.in_flight_frames.pop_back();
+        }
+        while self.in_flight_frames.len() >= 2 {
+            let _ = self.in_flight_frames.pop_front();
+        }
+        self.in_flight_frames.push_back(PendingFrame {
             render_start: clock.now(),
             render_duration_elements: None,
             render_duration_draw: None,
@@ -132,28 +157,47 @@ impl Timings {
     }
 
     pub fn elements_done(&mut self, clock: &Clock<Monotonic>) {
-        if let Some(frame) = self.pending_frame.as_mut() {
+        if let Some(frame) = self.in_flight_frames.back_mut() {
             frame.render_duration_elements = Some(Time::elapsed(&frame.render_start, clock.now()));
         }
     }
 
     pub fn draw_done(&mut self, clock: &Clock<Monotonic>) {
-        if let Some(frame) = self.pending_frame.as_mut() {
+        if let Some(frame) = self.in_flight_frames.back_mut() {
             frame.render_duration_draw = Some(
                 Time::elapsed(&frame.render_start, clock.now())
-                    - frame.render_duration_elements.unwrap_or(Duration::ZERO),
+                    .saturating_sub(frame.render_duration_elements.unwrap_or(Duration::ZERO)),
             );
         }
     }
 
     pub fn submitted_for_presentation(&mut self, clock: &Clock<Monotonic>) {
-        if let Some(frame) = self.pending_frame.as_mut() {
-            frame.presentation_submitted = Some(clock.now());
+        let now = clock.now();
+        let mut should_promote = false;
+        if let Some(frame) = self.in_flight_frames.back_mut() {
+            frame.presentation_submitted = Some(now);
+            if let Some(refresh_ns) = self.refresh_interval_ns {
+                let submit_dur = Time::elapsed(&frame.render_start, now);
+                let budget = Duration::from_nanos(refresh_ns.get() * 3 / 4);
+                if submit_dur + BASE_SAFETY_MARGIN >= budget {
+                    should_promote = true;
+                }
+            }
+        }
+        if should_promote {
+            self.promote_triple_buffering();
         }
     }
 
     pub fn presented(&mut self, value: Time<Monotonic>) {
-        if let Some(frame) = self.pending_frame.take() {
+        let submitted_pos = self
+            .in_flight_frames
+            .iter()
+            .position(|f| f.presentation_submitted.is_some());
+        if let Some(idx) = submitted_pos
+            && let Some(frame) = self.in_flight_frames.remove(idx)
+        {
+            let prev_presented = self.previous_frames.back().map(|f| f.presentation_presented);
             let new_frame = Frame {
                 render_start: frame.render_start,
                 render_duration_elements: frame.render_duration_elements.unwrap_or_default(),
@@ -167,6 +211,20 @@ impl Timings {
                     new_frame.frame_time().as_millis()
                 );
             }
+
+            if let Some(refresh_ns) = self.refresh_interval_ns {
+                let refresh = Duration::from_nanos(refresh_ns.get());
+                let missed_vblank = prev_presented.is_some_and(|prev| {
+                    Time::elapsed(&prev, value) > (refresh + refresh / 2)
+                        && Time::elapsed(&new_frame.render_start, value) > refresh
+                });
+                if missed_vblank || new_frame.submit_time() + BASE_SAFETY_MARGIN >= (refresh * 3 / 4) {
+                    self.promote_triple_buffering();
+                } else if new_frame.submit_time() + BASE_SAFETY_MARGIN <= (refresh * 3 / 5) {
+                    self.triple_buffering_hold = self.triple_buffering_hold.saturating_sub(1);
+                }
+            }
+
             self.previous_frames.push_back(new_frame);
 
             if let Some(overflow) = self.previous_frames.len().checked_sub(Self::CLEANUP * 2) {
@@ -176,7 +234,37 @@ impl Timings {
     }
 
     pub fn discard_current_frame(&mut self) {
-        let _ = self.pending_frame.take();
+        self.in_flight_frames.clear();
+    }
+
+    pub fn discard_unsubmitted_frame(&mut self) {
+        if self
+            .in_flight_frames
+            .back()
+            .is_some_and(|f| f.presentation_submitted.is_none())
+        {
+            let _ = self.in_flight_frames.pop_back();
+        }
+    }
+
+    /// Computes delay before starting a triple-buffered render-ahead frame (Mutter MR !1441).
+    pub fn next_triple_render_time(&self, clock: &Clock<Monotonic>) -> Duration {
+        let Some(refresh_ns) = self.refresh_interval_ns else {
+            return Duration::ZERO;
+        };
+        if self.vendor == Some(0x10de) {
+            return Duration::ZERO;
+        }
+        let refresh = Duration::from_nanos(refresh_ns.get());
+        let Some(avg_submittime) = self.avg_submittime(SAMPLE_TIME_WINDOW) else {
+            return Duration::ZERO;
+        };
+        // When CPU + GPU work approaches or exceeds one refresh period, overlap immediately.
+        if avg_submittime + BASE_SAFETY_MARGIN >= (refresh * 3 / 4) {
+            return Duration::ZERO;
+        }
+        let target_vblank_2 = self.next_presentation_time(clock) + refresh;
+        target_vblank_2.saturating_sub(avg_submittime + BASE_SAFETY_MARGIN)
     }
 
     pub fn max_rendertime(&self) -> Duration {

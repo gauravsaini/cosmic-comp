@@ -180,10 +180,17 @@ pub type GbmDrmOutput = DrmOutput<
 pub enum QueueState {
     #[default]
     Idle,
-    /// A redraw is queued.
+    /// A redraw is queued (0 frames in KMS).
     Queued(RegistrationToken),
-    /// We submitted a frame to the KMS and waiting for it to be presented.
-    WaitingForVBlank { redraw_needed: bool },
+    /// 1 frame submitted to KMS; optional render-ahead timer for dynamic triple buffering.
+    WaitingForVBlank {
+        redraw_needed: bool,
+        queued_render: Option<RegistrationToken>,
+    },
+    /// 2 frames in flight: Frame N in KMS + Frame N+1 queued in Smithay Swapchain (Mutter !1441).
+    TripleBuffered {
+        redraw_needed: bool,
+    },
     /// We did not submit anything to KMS and made a timer to fire at the estimated VBlank.
     WaitingForEstimatedVBlank(RegistrationToken),
     /// A redraw is queued on top of the above.
@@ -196,7 +203,10 @@ pub enum QueueState {
 impl QueueState {
     fn tokens(&self) -> Vec<RegistrationToken> {
         match *self {
-            QueueState::Idle | QueueState::WaitingForVBlank { .. } => Vec::new(),
+            QueueState::Idle | QueueState::TripleBuffered { .. } => Vec::new(),
+            QueueState::WaitingForVBlank { queued_render, .. } => {
+                queued_render.into_iter().collect()
+            }
             QueueState::Queued(token) | QueueState::WaitingForEstimatedVBlank(token) => {
                 vec![token]
             }
@@ -662,8 +672,14 @@ fn surface_thread(
                         | QueueState::WaitingForEstimatedVBlank(token) => {
                             state.loop_handle.remove(token);
                         }
-                        QueueState::WaitingForVBlank { .. } => {
-                            state.timings.discard_current_frame()
+                        QueueState::WaitingForVBlank { queued_render, .. } => {
+                            if let Some(token) = queued_render {
+                                state.loop_handle.remove(token);
+                            }
+                            state.timings.discard_current_frame();
+                        }
+                        QueueState::TripleBuffered { .. } => {
+                            state.timings.discard_current_frame();
                         }
                         QueueState::WaitingForEstimatedVBlankAndQueued {
                             estimated_vblank,
@@ -710,7 +726,13 @@ impl SurfaceThreadState {
             QueueState::Queued(token) | QueueState::WaitingForEstimatedVBlank(token) => {
                 self.loop_handle.remove(token);
             }
-            QueueState::WaitingForVBlank { .. } => self.timings.discard_current_frame(),
+            QueueState::WaitingForVBlank { queued_render, .. } => {
+                if let Some(token) = queued_render {
+                    self.loop_handle.remove(token);
+                }
+                self.timings.discard_current_frame();
+            }
+            QueueState::TripleBuffered { .. } => self.timings.discard_current_frame(),
             QueueState::WaitingForEstimatedVBlankAndQueued {
                 estimated_vblank,
                 queued_render,
@@ -801,10 +823,14 @@ impl SurfaceThreadState {
         // handle edge-cases right after resume
         if !matches!(
             self.state,
-            QueueState::WaitingForVBlank { .. } | QueueState::Idle
+            QueueState::WaitingForVBlank { .. }
+                | QueueState::TripleBuffered { .. }
+                | QueueState::Idle
         ) {
             match mem::replace(&mut self.state, QueueState::Idle) {
-                QueueState::WaitingForVBlank { .. } | QueueState::Idle => unreachable!(),
+                QueueState::WaitingForVBlank { .. }
+                | QueueState::TripleBuffered { .. }
+                | QueueState::Idle => unreachable!(),
                 QueueState::Queued(token) | QueueState::WaitingForEstimatedVBlank(token) => {
                     self.loop_handle.remove(token);
                 }
@@ -916,7 +942,25 @@ impl SurfaceThreadState {
         let redraw_needed = match mem::replace(&mut self.state, QueueState::Idle) {
             QueueState::Idle => unreachable!(),
             QueueState::Queued(_) => unreachable!(),
-            QueueState::WaitingForVBlank { redraw_needed } => redraw_needed,
+            QueueState::WaitingForVBlank {
+                redraw_needed,
+                queued_render,
+            } => {
+                if let Some(token) = queued_render {
+                    self.loop_handle.remove(token);
+                    true
+                } else {
+                    redraw_needed
+                }
+            }
+            QueueState::TripleBuffered { redraw_needed } => {
+                // Smithay's `frame_submitted()` just promoted the queued render-ahead frame to KMS!
+                self.state = QueueState::WaitingForVBlank {
+                    redraw_needed: false,
+                    queued_render: None,
+                };
+                redraw_needed
+            }
             QueueState::WaitingForEstimatedVBlank(_) => unreachable!(),
             QueueState::WaitingForEstimatedVBlankAndQueued { .. } => unreachable!(),
         };
@@ -937,7 +981,7 @@ impl SurfaceThreadState {
         match mem::replace(&mut self.state, QueueState::Idle) {
             QueueState::Idle => unreachable!(),
             QueueState::Queued(_) => unreachable!(),
-            QueueState::WaitingForVBlank { .. } => unreachable!(),
+            QueueState::WaitingForVBlank { .. } | QueueState::TripleBuffered { .. } => unreachable!(),
             QueueState::WaitingForEstimatedVBlank(_) => (),
             // The timer fired just in front of a redraw.
             QueueState::WaitingForEstimatedVBlankAndQueued { queued_render, .. } => {
@@ -959,10 +1003,65 @@ impl SurfaceThreadState {
             return;
         };
 
-        if let QueueState::WaitingForVBlank { .. } = &self.state {
-            // We're waiting for VBlank, request a redraw afterwards.
-            self.state = QueueState::WaitingForVBlank {
+        if let QueueState::TripleBuffered { .. } = &self.state {
+            // Cap render-ahead strictly at 2 in-flight frames (3 swapchain buffers total).
+            self.state = QueueState::TripleBuffered {
                 redraw_needed: true,
+            };
+            return;
+        }
+
+        if let QueueState::WaitingForVBlank {
+            redraw_needed,
+            queued_render,
+        } = &self.state
+        {
+            let prev_redraw_needed = *redraw_needed;
+            if let Some(existing_token) = *queued_render {
+                if !force {
+                    return;
+                }
+                self.loop_handle.remove(existing_token);
+            } else if !self.timings.is_triple_buffering_active() {
+                self.state = QueueState::WaitingForVBlank {
+                    redraw_needed: true,
+                    queued_render: None,
+                };
+                return;
+            }
+
+            // Dynamic Triple Buffering (Mutter MR !1441): schedule render-ahead for VBlank N+1
+            // while Frame N is waiting for VBlank N in KMS, overlapping CPU blur & GPU work.
+            let estimated_presentation = Duration::from(self.clock.now())
+                + self.timings.next_presentation_time(&self.clock)
+                + self.timings.refresh_interval();
+            let render_start = self.timings.next_triple_render_time(&self.clock);
+            let timer = if render_start.is_zero() {
+                Timer::immediate()
+            } else {
+                Timer::from_duration(render_start)
+            };
+            let token = self
+                .loop_handle
+                .insert_source(timer, move |_time, _, state| {
+                    if let QueueState::WaitingForVBlank { queued_render, .. } = &mut state.state {
+                        *queued_render = None;
+                    }
+                    if let Err(err) = state.redraw(estimated_presentation) {
+                        let name = state.output.name();
+                        warn!(?name, "Failed to submit triple-buffered rendering: {:?}", err);
+                        state.timings.discard_unsubmitted_frame();
+                        state.queue_redraw(true);
+                    }
+                    TimeoutAction::Drop
+                })
+                .expect("Failed to schedule triple-buffered render");
+            if self.paused {
+                let _ = self.loop_handle.disable(&token);
+            }
+            self.state = QueueState::WaitingForVBlank {
+                redraw_needed: prev_redraw_needed,
+                queued_render: Some(token),
             };
             return;
         }
@@ -984,8 +1083,8 @@ impl SurfaceThreadState {
         let render_start = self.timings.next_render_time(&self.clock);
 
         let timer = if render_start.is_zero() {
-            trace!("Running late for frame.");
-            // TODO triple buffering
+            trace!("Running late for frame; promoting dynamic triple buffering.");
+            self.timings.promote_triple_buffering();
             Timer::immediate()
         } else {
             Timer::from_duration(render_start)
@@ -1380,13 +1479,27 @@ impl SurfaceThreadState {
 
                         // Update `state` after `queue_frame`, before any early return from errors
                         if x.is_ok() {
-                            let new_state = QueueState::WaitingForVBlank {
-                                redraw_needed: false,
-                            };
-                            match mem::replace(&mut self.state, new_state) {
-                                QueueState::Idle => unreachable!(),
+                            let prev = mem::replace(
+                                &mut self.state,
+                                QueueState::WaitingForVBlank {
+                                    redraw_needed: false,
+                                    queued_render: None,
+                                },
+                            );
+                            match prev {
+                                QueueState::Idle | QueueState::TripleBuffered { .. } => {
+                                    unreachable!()
+                                }
                                 QueueState::Queued(_) => (),
-                                QueueState::WaitingForVBlank { .. } => unreachable!(),
+                                QueueState::WaitingForVBlank {
+                                    redraw_needed,
+                                    queued_render,
+                                } => {
+                                    if let Some(tok) = queued_render {
+                                        self.loop_handle.remove(tok);
+                                    }
+                                    self.state = QueueState::TripleBuffered { redraw_needed };
+                                }
                                 QueueState::WaitingForEstimatedVBlank(estimated_vblank)
                                 | QueueState::WaitingForEstimatedVBlankAndQueued {
                                     estimated_vblank,
@@ -1395,6 +1508,8 @@ impl SurfaceThreadState {
                                     self.loop_handle.remove(estimated_vblank);
                                 }
                             };
+                        } else {
+                            self.timings.discard_unsubmitted_frame();
                         }
 
                         for (session, frame, res) in frames {
@@ -1422,6 +1537,20 @@ impl SurfaceThreadState {
                             if self.mirroring.is_none() {
                                 self.frame_callback_seq = self.frame_callback_seq.wrapping_add(1);
                                 self.send_frame_callbacks();
+                            }
+                        } else if let QueueState::WaitingForVBlank {
+                            redraw_needed,
+                            queued_render,
+                        } = &mut self.state
+                        {
+                            // Frame N is still scanning out in KMS; keep WaitingForVBlank intact.
+                            if let Some(tok) = queued_render.take() {
+                                self.loop_handle.remove(tok);
+                            }
+                            if additional_frame_flags
+                                .contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
+                            {
+                                *redraw_needed = true;
                             }
                         } else {
                             // we don't expect a vblank
@@ -1460,7 +1589,7 @@ impl SurfaceThreadState {
         match mem::take(&mut self.state) {
             QueueState::Idle => unreachable!(),
             QueueState::Queued(_) => (),
-            QueueState::WaitingForVBlank { .. } => unreachable!(),
+            QueueState::WaitingForVBlank { .. } | QueueState::TripleBuffered { .. } => unreachable!(),
             QueueState::WaitingForEstimatedVBlank(token)
             | QueueState::WaitingForEstimatedVBlankAndQueued {
                 estimated_vblank: token,
