@@ -48,6 +48,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic", default-features = fa
 libseat = { version = "0.2.3", features = ["custom_logger"] }
 libsystemd = { version = "0.7", optional = true }
 log-panics = { version = "2", features = ["with-backtrace"] }
+alphonso-icu = { path = "/mnt/sdc2/cosmic-mac/alphonso-icu" }
 ordered-float = "5.1"
 png = "0.18"
 regex = "1"
