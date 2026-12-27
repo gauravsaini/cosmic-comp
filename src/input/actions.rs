@@ -1048,7 +1048,97 @@ impl State {
                 }
             }
 
-            Action::Spawn(command) => self.spawn_command(command),
+            Action::Spawn(command) => match command.as_str() {
+                "__macos_hide_app" => {
+                    let mut shell = self.common.shell.write();
+                    let target_app = seat
+                        .get_keyboard()
+                        .unwrap()
+                        .current_focus()
+                        .and_then(|f| f.active_window())
+                        .map(|w| w.app_id());
+                    if let Some(app_id) = target_app.filter(|id| !id.is_empty()) {
+                        let output = seat.active_output();
+                        let to_hide: Vec<_> = shell
+                            .active_space(&output)
+                            .into_iter()
+                            .flat_map(|w| w.mapped())
+                            .map(|m| m.active_window())
+                            .filter(|s| s.app_id() == app_id)
+                            .collect();
+                        for win in to_hide {
+                            shell.minimize_request(&win, ModalBehavior::Block);
+                        }
+                    } else if let Some(focused_window) = seat
+                        .get_keyboard()
+                        .unwrap()
+                        .current_focus()
+                        .and_then(|f| f.active_window())
+                    {
+                        shell.minimize_request(&focused_window, ModalBehavior::Block);
+                    }
+                }
+                "__macos_hide_others" => {
+                    let mut shell = self.common.shell.write();
+                    let target_app = seat
+                        .get_keyboard()
+                        .unwrap()
+                        .current_focus()
+                        .and_then(|f| f.active_window())
+                        .map(|w| w.app_id());
+                    if let Some(app_id) = target_app.filter(|id| !id.is_empty()) {
+                        let output = seat.active_output();
+                        let to_hide: Vec<_> = shell
+                            .active_space(&output)
+                            .into_iter()
+                            .flat_map(|w| w.mapped())
+                            .map(|m| m.active_window())
+                            .filter(|s| s.app_id() != app_id)
+                            .collect();
+                        for win in to_hide {
+                            shell.minimize_request(&win, ModalBehavior::Block);
+                        }
+                    }
+                }
+                "__macos_same_app_next" | "__macos_same_app_prev" => {
+                    let reverse = command == "__macos_same_app_prev";
+                    let next_target = {
+                        let shell = self.common.shell.read();
+                        let current_elem = match seat.get_keyboard().unwrap().current_focus() {
+                            Some(KeyboardFocusTarget::Element(m)) => Some(m),
+                            _ => None,
+                        };
+                        if let Some(cur) = current_elem {
+                            let app_id = cur.active_window().app_id();
+                            let output = seat.active_output();
+                            let siblings: Vec<_> = shell
+                                .active_space(&output)
+                                .into_iter()
+                                .flat_map(|w| w.mapped())
+                                .filter(|m| !app_id.is_empty() && m.active_window().app_id() == app_id)
+                                .cloned()
+                                .collect();
+                            if siblings.len() > 1 {
+                                let pos = siblings.iter().position(|m| m == &cur).unwrap_or(0);
+                                let next_idx = if reverse {
+                                    (pos + siblings.len() - 1) % siblings.len()
+                                } else {
+                                    (pos + 1) % siblings.len()
+                                };
+                                Some(KeyboardFocusTarget::Element(siblings[next_idx].clone()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(target) = next_target {
+                        Shell::set_focus(self, Some(&target), seat, Some(serial), true);
+                    }
+                }
+                _ => self.spawn_command(command),
+            },
 
             x @ Action::ZoomIn | x @ Action::ZoomOut => {
                 let change = {
