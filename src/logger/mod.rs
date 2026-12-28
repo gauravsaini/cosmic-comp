@@ -12,7 +12,26 @@ use tracing::{debug, info};
 use tracing_journald as journald;
 use tracing_subscriber::{EnvFilter, filter::Directive, fmt, prelude::*};
 
+/// Lock-free KMS frame timing and dynamic triple-buffering telemetry handles.
+#[derive(Debug)]
+pub struct KmsIcuMetrics {
+    pub render_elements_us: alphonso_icu::Histogram,
+    pub render_draw_us: alphonso_icu::Histogram,
+    pub submit_us: alphonso_icu::Histogram,
+    pub present_us: alphonso_icu::Histogram,
+    pub triple_buffered: alphonso_icu::Gauge,
+    pub triple_promotions_total: alphonso_icu::Counter,
+    pub missed_vblanks_total: alphonso_icu::Counter,
+    pub frames_presented_total: alphonso_icu::Counter,
+}
+
 static ICU_GUARD: OnceLock<alphonso_icu::Icu> = OnceLock::new();
+static KMS_METRICS: OnceLock<KmsIcuMetrics> = OnceLock::new();
+
+/// Returns lock-free KMS telemetry handles when `alphonso-icu` is active.
+pub fn kms_metrics() -> Option<&'static KmsIcuMetrics> {
+    KMS_METRICS.get()
+}
 
 pub fn init_logger() -> Result<()> {
     let level = if cfg!(debug_assertions) {
@@ -30,9 +49,21 @@ pub fn init_logger() -> Result<()> {
     );
 
     let mut icu_spec = alphonso_icu::ProcessSpec::new("cosmic-comp", env!("CARGO_PKG_VERSION"));
-    icu_spec.default_filter = default_directives.clone();
+    icu_spec.default_filter = default_directives;
 
     if let Ok(icu) = alphonso_icu::init(icu_spec) {
+        let reg = icu.metrics();
+        let handles = KmsIcuMetrics {
+            render_elements_us: reg.histogram("kms.render_elements_us"),
+            render_draw_us: reg.histogram("kms.render_draw_us"),
+            submit_us: reg.histogram("kms.submit_us"),
+            present_us: reg.histogram("kms.present_us"),
+            triple_buffered: reg.gauge("kms.triple_buffered"),
+            triple_promotions_total: reg.counter("kms.triple_promotions_total"),
+            missed_vblanks_total: reg.counter("kms.missed_vblanks_total"),
+            frames_presented_total: reg.counter("kms.frames_presented_total"),
+        };
+        let _ = KMS_METRICS.set(handles);
         let _ = ICU_GUARD.set(icu);
     } else {
         let filter = EnvFilter::try_from_default_env()

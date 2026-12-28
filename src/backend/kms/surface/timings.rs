@@ -132,7 +132,14 @@ impl Timings {
 
     pub fn promote_triple_buffering(&mut self) {
         if !self.vrr {
+            let was_active = self.triple_buffering_hold > 0;
             self.triple_buffering_hold = TRIPLE_BUFFER_HOLD_FRAMES;
+            if let Some(m) = crate::logger::kms_metrics() {
+                if !was_active {
+                    m.triple_promotions_total.inc();
+                }
+                m.triple_buffered.set(1);
+            }
         }
     }
 
@@ -218,11 +225,30 @@ impl Timings {
                     Time::elapsed(&prev, value) > (refresh + refresh / 2)
                         && Time::elapsed(&new_frame.render_start, value) > refresh
                 });
+                if missed_vblank
+                    && let Some(m) = crate::logger::kms_metrics()
+                {
+                    m.missed_vblanks_total.inc();
+                }
                 if missed_vblank || new_frame.submit_time() + BASE_SAFETY_MARGIN >= (refresh * 3 / 4) {
                     self.promote_triple_buffering();
                 } else if new_frame.submit_time() + BASE_SAFETY_MARGIN <= (refresh * 3 / 5) {
                     self.triple_buffering_hold = self.triple_buffering_hold.saturating_sub(1);
                 }
+            }
+
+            if let Some(m) = crate::logger::kms_metrics() {
+                m.frames_presented_total.inc();
+                m.render_elements_us
+                    .observe(new_frame.render_duration_elements.as_micros().min(u128::from(u64::MAX)) as u64);
+                m.render_draw_us
+                    .observe(new_frame.render_duration_draw.as_micros().min(u128::from(u64::MAX)) as u64);
+                m.submit_us
+                    .observe(new_frame.submit_time().as_micros().min(u128::from(u64::MAX)) as u64);
+                m.present_us
+                    .observe(new_frame.frame_time().as_micros().min(u128::from(u64::MAX)) as u64);
+                m.triple_buffered
+                    .set(i64::from(self.is_triple_buffering_active()));
             }
 
             self.previous_frames.push_back(new_frame);

@@ -36,7 +36,16 @@ pub fn init_backend_auto(
                     Err(err) => {
                         warn!(?err, "Initializing X11 Backend failed.");
                         info!("Falling back to winit backend.");
-                        winit::init_backend(dh, event_loop, state)
+                        match winit::init_backend(dh, event_loop, state) {
+                            Ok(_) => Ok(()),
+                            Err(winit_err) => {
+                                warn!(
+                                    ?winit_err,
+                                    "Winit backend failed on stale display env; falling back to KMS backend."
+                                );
+                                kms::init_backend(dh, event_loop, state)
+                            }
+                        }
                     }
                 }
             } else {
